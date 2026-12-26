@@ -26,21 +26,21 @@ jobs:
 
       - name: 取源码（空仓库模式）
         shell: pwsh
-        env:
-          SRC_REF: ${{ inputs.source_ref || 'rc/v1.1.1-p15' }}
         run: |
           if (-not (Test-Path build.py)) {
-            Write-Output "从 Gitee 拉 $env:SRC_REF"
-            git clone --depth 1 --branch $env:SRC_REF https://gitee.com/zhoufei_zh/clip-cut.git src
+            $ref = if ($env:INPUT_REF) { $env:INPUT_REF } else { 'rc/v1.1.1-p15' }
+            Write-Output "从 Gitee 拉 $ref"
+            git clone --depth 1 --branch $ref https://gitee.com/zhoufei_zh/clip-cut.git src
             if ($LASTEXITCODE -ne 0) { throw 'Gitee clone 失败' }
             robocopy src . /E /XD src\.git /NFL /NDL /NJH /NJS /NP | Out-Null
-            Write-Output "robocopy rc=$LASTEXITCODE"
             $LASTEXITCODE = 0
             Remove-Item src -Recurse -Force -ErrorAction SilentlyContinue
           }
           if (-not (Test-Path build.py)) { throw '缺 build.py' }
           if (-not (Test-Path tools/fetch_bin.py)) { throw '缺 tools/fetch_bin.py' }
           Get-ChildItem -Name | Select-Object -First 25
+        env:
+          INPUT_REF: ${{ inputs.source_ref }}
 
       - uses: actions/setup-python@v5
         with:
@@ -74,15 +74,20 @@ jobs:
           key: bin-win64-${{ hashFiles('tools/fetch_bin.py') }}
 
       - name: 补齐 bin/ 六件套
+        id: bin
+        continue-on-error: true
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           python tools/fetch_bin.py *>&1 | Tee-Object -FilePath build.log -Append
-          exit $LASTEXITCODE
+          $c = $LASTEXITCODE
+          Write-Output "fetch_bin rc=$c"
+          exit $c
 
       - name: 打包
         id: build
+        if: steps.bin.outcome == 'success'
         continue-on-error: true
         shell: pwsh
         run: |
@@ -91,7 +96,7 @@ jobs:
           Write-Output "build.py rc=$code"
           exit $code
 
-      - name: 发 Release
+      - name: 发产物 Release
         if: steps.build.outcome == 'success'
         shell: pwsh
         env:
@@ -99,29 +104,30 @@ jobs:
         run: |
           $zip = Get-ChildItem 'dist/UniStudio-*-win64.zip' | Select-Object -First 1
           if (-not $zip) { throw 'dist 里没有 zip' }
+          Write-Output "产物 $($zip.Name) $([math]::Round($zip.Length/1MB,1)) MB"
+          $h = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
           $tag = "winbuild-${{ github.run_number }}"
-          Write-Output "发布 $tag <- $($zip.Name) $([math]::Round($zip.Length/1MB,1)) MB"
-          gh release create $tag $zip.FullName --title "$($zip.BaseName)" --notes "自动构建 ${{ github.sha }}"
-          Get-Content build.log -Tail 30
+          $body = @{ tag_name = $tag; name = $zip.BaseName; body = "自动构建 ${{ github.sha }}" } | ConvertTo-Json
+          $rel = Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases" -Headers $h -Body $body -ContentType 'application/json'
+          $up = "$($rel.upload_url -replace '\{.*$','')?name=$($zip.Name)"
+          & curl.exe -sS -X POST -H "Authorization: Bearer $env:GH_TOKEN" -H 'Content-Type: application/zip' --data-binary "@$($zip.FullName)" $up | Out-Null
+          Write-Output "已发布 https://github.com/$env:GITHUB_REPOSITORY/releases/tag/$tag"
 
-      - name: 留日志
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-log
-          path: build.log
-          if-no-files-found: warn
-          retention-days: 14
-
-      - name: 失败也公开日志
-        if: always() && steps.build.outcome != 'success'
+      - name: 失败时把日志贴成注解 + 公开 Release
+        if: always() && (steps.bin.outcome != 'success' || steps.build.outcome != 'success')
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if (Test-Path build.log) {
-            gh release create "log-${{ github.run_number }}" build.log --title "log-${{ github.run_number }}" --notes "build.py 自检失败日志" 2>&1 | Write-Output
+            $tail = (Get-Content build.log -Tail 45) -join "`n"
+            $ann = $tail -replace '%','%25' -replace "`r",'' -replace "`n",'%0A'
+            Write-Output "::error title=构建失败日志::$ann"
+            $h = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
+            $tag = "log-${{ github.run_number }}"
+            $body = @{ tag_name = $tag; name = "日志 $tag"; body = "构建失败日志" } | ConvertTo-Json
+            $rel = Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases" -Headers $h -Body $body -ContentType 'application/json'
+            $up = "$($rel.upload_url -replace '\{.*$','')?name=build.log"
+            & curl.exe -sS -X POST -H "Authorization: Bearer $env:GH_TOKEN" -H 'Content-Type: application/octet-stream' --data-binary "@build.log" $up | Out-Null
           }
-          Write-Output '::error::build.py --zip 未通过，见 build.log'
-          if (Test-Path build.log) { Get-Content build.log -Tail 40 }
           exit 1
