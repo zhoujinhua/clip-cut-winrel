@@ -7,9 +7,19 @@
 Mach-O 二进制混进 Windows 产物。
 
 用法（在仓库根，Windows 或 CI 均可）：
-  python tools/fetch_bin.py           # 缺什么补什么
+  python tools/fetch_bin.py           # 缺什么补什么（已有且是 PE 就跳过）
   python tools/fetch_bin.py --force   # 全部重下
-  python tools/fetch_bin.py --check   # 只体检不下载
+  python tools/fetch_bin.py --check   # 只体检不下载，缺什么列出来
+
+来源：
+  ffmpeg.exe / ffprobe.exe        gyan.dev  essentials 静态构建
+  mpv.exe / mpv.com / d3dcompiler_43.dll
+                                  shinchiro/mpv-winbuild-cmake 最新 x86_64 包
+  untrunc/untrunc.exe             anthwlock/untrunc latest/untrunc_x64.zip
+
+可选环境变量：
+  GITHUB_TOKEN   调 GitHub API 查最新 release 时用（避开限流）
+  SEVENZIP       7z 可执行文件路径（默认自动找 7-Zip / PATH / py7zr）
 """
 from __future__ import annotations
 
@@ -34,10 +44,19 @@ UNTRUNC_URL = ("https://github.com/anthwlock/untrunc/releases/download/"
 MPV_API = ("https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/"
            "releases/latest")
 
+# 交付必需项（缺了就一定打不出可用产物）
 REQUIRED = ["ffmpeg.exe", "ffprobe.exe", "mpv.exe", "mpv.com"]
+# 运行时加分项（缺了自检不拦，但硬解/修复会退化）
 OPTIONAL = ["d3dcompiler_43.dll", "untrunc/untrunc.exe"]
 
 UA = {"User-Agent": "clip-cut-fetch-bin/1.0"}
+
+# Windows 控制台默认 cp1252，打印中文会 UnicodeEncodeError；统一走 UTF-8
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 
 def log(msg: str) -> None:
@@ -49,7 +68,7 @@ def http_get(url: str, headers: dict | None = None) -> bytes:
     if headers:
         h.update(headers)
     req = urllib.request.Request(url, headers=h)
-    with urllib.request.urlopen(req, timeout=180) as r:
+    with urllib.request.urlopen(req, timeout=120) as r:
         return r.read()
 
 
@@ -99,6 +118,7 @@ def un7z(blob: bytes, tmp: Path) -> Path:
 
 
 def take(tree: Path, name: str, dst: Path) -> bool:
+    """在解压树的任意层级里找 name，拷到 dst。"""
     for p in tree.rglob(name):
         if p.is_file():
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -113,11 +133,13 @@ def report() -> int:
     for name in REQUIRED + OPTIONAL:
         p = BIN / name
         if not p.exists():
+            tag = "缺失"
             missing_req += 0 if name in OPTIONAL else 1
-            log(f"  [--] {name:<24} 缺失")
+            log(f"  [--] {name:<24} {tag}")
         elif not is_pe(p):
+            tag = "不是 Windows PE（可能是 mac/Linux 二进制）"
             missing_req += 0 if name in OPTIONAL else 1
-            log(f"  [!!] {name:<24} 不是 Windows PE")
+            log(f"  [!!] {name:<24} {tag}")
         else:
             log(f"  [OK] {name:<24} {p.stat().st_size / 1048576:.1f} MB")
     return missing_req
@@ -135,8 +157,10 @@ def fetch_ffmpeg(force: bool) -> None:
         with zipfile.ZipFile(io.BytesIO(blob)) as z:
             z.extractall(tmp / "x")
         for n in names:
-            log(f"  -> bin/{n}" if take(tmp / "x", n, BIN / n)
-                else f"  [warn] ffmpeg 包内未找到 {n}")
+            if not take(tmp / "x", n, BIN / n):
+                log(f"  [warn] ffmpeg 包内未找到 {n}")
+            else:
+                log(f"  -> bin/{n}")
 
 
 def mpv_asset_url() -> str:
@@ -190,6 +214,7 @@ def fetch_untrunc(force: bool) -> None:
         out = BIN / "untrunc"
         if out.exists():
             shutil.rmtree(out)
+        # 同目录的 dll 一起带走（untrunc 依赖 ffmpeg dll）
         shutil.copytree(src.parent, out)
         log(f"  -> bin/untrunc/（{len(list(out.iterdir()))} 个文件）")
 
