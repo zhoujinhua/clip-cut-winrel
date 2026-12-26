@@ -1,0 +1,133 @@
+name: build-win64
+
+# 出 Windows 免安装成品包：dist/UniStudio-<ver>-win64.zip
+#
+# 两种用法：
+#   A) 放进项目仓库 → 直接打当前 checkout
+#   B) 放进"仅 CI"的空仓库 → 先从 Gitee 拉源码再打包（本仓库就是这个用法）
+# 产物走 Release，公开可下，不需要登录 GitHub。
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "Gitee 源码分支/tag（仅空仓库模式生效）"
+        required: false
+        default: "rc/v1.1.1-p15"
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 补上工程源码（空仓库模式）
+        shell: pwsh
+        env:
+          SRC_REF: ${{ inputs.source_ref || 'rc/v1.1.1-p15' }}
+        run: |
+          if (Test-Path 'build.py') {
+            Write-Output '工作区已有 build.py，直接打当前 checkout'
+            exit 0
+          }
+          Write-Output "工作区没有工程，从 Gitee 拉 $env:SRC_REF"
+          git clone --depth 1 --branch $env:SRC_REF https://gitee.com/zhoufei_zh/clip-cut.git src
+          if (Test-Path 'tools/fetch_bin.py') {
+            New-Item -ItemType Directory -Force -Path 'src/tools' | Out-Null
+            Copy-Item 'tools/fetch_bin.py' 'src/tools/fetch_bin.py' -Force
+          }
+          # robocopy 合并同名目录；>=8 才是真错误
+          robocopy 'src' '.' /E /XD 'src\.git' /NFL /NDL /NJH /NJS /NP | Out-Null
+          if ($LASTEXITCODE -ge 8) { throw "robocopy 合并源码失败：$LASTEXITCODE" }
+          Remove-Item 'src' -Recurse -Force -ErrorAction SilentlyContinue
+          if (-not (Test-Path 'build.py')) { throw '源码拉取后仍没有 build.py' }
+          Write-Output '--- 工程根文件 ---'
+          Get-ChildItem -Name | Select-Object -First 30
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: "x64"
+
+      - name: 安装打包依赖
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-build.txt
+
+      - name: 安装 MinGW-w64（编原生托盘壳）
+        shell: pwsh
+        run: |
+          $g = 'C:\ProgramData\mingw64\mingw64\bin\g++.exe'
+          if (-not (Test-Path $g)) { choco install mingw --no-progress -y }
+          if (-not (Test-Path $g)) {
+            $hit = Get-ChildItem 'C:\ProgramData\mingw64','C:\msys64','C:\mingw64' `
+                     -Filter g++.exe -Recurse -ErrorAction SilentlyContinue |
+                   Select-Object -First 1
+            if ($hit) { $g = $hit.FullName }
+          }
+          if (-not (Test-Path $g)) { throw 'g++ 未找到，无法编译 UniStudio.exe' }
+          "UNISTUDIO_GXX=$g" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          (Split-Path $g) | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+          Write-Output "g++ = $g"
+
+      - name: 缓存 bin/ 工具链
+        uses: actions/cache@v4
+        with:
+          path: bin
+          key: bin-win64-${{ hashFiles('tools/fetch_bin.py') }}
+
+      - name: 补齐 bin/ 六件套
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python tools/fetch_bin.py
+
+      - name: 打包（含自检）
+        id: build
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          python build.py --zip *>&1 | Tee-Object -FilePath build.log
+          $code = $LASTEXITCODE
+          Write-Output "build.py 退出码：$code"
+          exit $code
+
+      - name: 发布 Release（成功）
+        if: steps.build.outcome == 'success'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $zip = Get-ChildItem 'dist/UniStudio-*-win64.zip' | Select-Object -First 1
+          if (-not $zip) { throw '没找到 dist 里的 zip' }
+          $tag = "winbuild-${{ github.run_number }}"
+          Write-Output "发布 $tag <- $($zip.Name)  $([math]::Round($zip.Length/1MB,1)) MB"
+          gh release create $tag $zip.FullName --title "$($zip.BaseName)" `
+            --notes "自动构建 · commit ${{ github.sha }}"
+          Get-Content build.log -Tail 25
+
+      - name: 上传日志副本
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: 失败时公开日志（便于排查）
+        if: steps.build.outcome != 'success'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "log-${{ github.run_number }}"
+          gh release create $tag build.log --title "$tag（自检失败日志）" `
+            --notes "build.py --zip 自检未通过，下载 build.log 看 [FAIL] 行"
+          exit 1
