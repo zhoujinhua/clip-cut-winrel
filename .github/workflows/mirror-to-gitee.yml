@@ -1,0 +1,147 @@
+name: mirror-to-gitee
+
+# 把 GitHub Release 里的成品包镜像到 Gitee 发行版（国内直连下载）
+# 为什么分卷：Gitee 发行版单个附件上限 100M（GVP 200M），185M 的 zip 传不上去
+# 用法：Actions 页面选 mirror-to-gitee → Run workflow
+# 需要仓库 secret：GITEE_TOKEN（Gitee 私人令牌，勾 projects 即可）
+
+on:
+  workflow_dispatch:
+    inputs:
+      gh_tag:
+        description: 'GitHub Release tag（源）'
+        required: true
+        default: 'winbuild-6'
+      gitee_tag:
+        description: 'Gitee 发行版 tag（目标）'
+        required: true
+        default: 'winbuild-6'
+
+permissions:
+  contents: read
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+      GOP: zhoufei_zh
+      GREPO: clip-cut
+      TARGET: rc/v1.1.1-p15
+      PART_MB: '90'
+      INPUT_TAG: ${{ inputs.gh_tag }}
+      GTAG: ${{ inputs.gitee_tag }}
+    steps:
+      - name: 校验 GITEE_TOKEN
+        run: |
+          if [ -z "${GITEE_TOKEN}" ]; then
+            echo "::error title=缺 GITEE_TOKEN::仓库 Settings → Secrets and variables → Actions 新增 GITEE_TOKEN（Gitee 私人令牌）"
+            exit 1
+          fi
+
+      - name: 从 GitHub Release 取产物
+        run: |
+          set -euo pipefail
+          api="https://api.github.com/repos/${{ github.repository }}/releases/tags/${INPUT_TAG}"
+          meta=$(curl -sSL -H "Authorization: Bearer ${GH_TOKEN}" -H 'Accept: application/vnd.github+json' "$api")
+          name=$(echo "$meta" | jq -r '.assets[0].name // empty')
+          aurl=$(echo "$meta" | jq -r '.assets[0].url // empty')
+          size=$(echo "$meta" | jq -r '.assets[0].size // 0')
+          if [ -z "$name" ] || [ -z "$aurl" ]; then echo "tag ${INPUT_TAG} 下没有附件"; exit 1; fi
+          echo "取 $name ($((size/1024/1024)) MB)"
+          curl -sSL --retry 3 -H "Authorization: Bearer ${GH_TOKEN}" -H 'Accept: application/octet-stream' -o "$name" "$aurl"
+          ls -l "$name"
+          echo "ASSET_NAME=$name" >> "$GITHUB_ENV"
+
+      - name: 分卷（每卷 90M）
+        run: |
+          set -euo pipefail
+          split -b ${PART_MB}m -d -a 3 --verbose "$ASSET_NAME" "$ASSET_NAME.part"
+          sha256sum "$ASSET_NAME" "$ASSET_NAME".part* > SHA256SUMS.txt
+          cat SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
+          ls -l "$ASSET_NAME".part*
+
+      - name: 写说明与合并脚本
+        run: |
+          set -euo pipefail
+          {
+            echo "# ${GTAG}"
+            echo
+            echo 'UniStudio Windows 免安装成品包（国内镜像）。'
+            echo "GitHub 原件：https://github.com/${{ github.repository }}/releases/tag/${INPUT_TAG}"
+            echo
+            echo '## 下载后怎么用'
+            echo
+            echo '1. 把全部 .part001/.part002/... 分卷和 restore-gitee-release.bat 下载到同一个文件夹；'
+            echo '2. 双击 restore-gitee-release.bat，它会按顺序合并成分卷前的 zip；'
+            echo '3. 解压得到的 zip，双击 UniStudio.exe 即可运行，不需要装 Python。'
+            echo
+            echo '分卷是 Gitee 单附件 100M 上限导致的，合并前后的校验值见此页面附件 SHA256SUMS.txt。'
+            echo
+            echo '## 校验值'
+            echo '```'
+            cat SHA256SUMS.txt
+            echo '```'
+          } > notes.md
+
+          name="$ASSET_NAME"
+          {
+            echo '@echo off'
+            echo 'setlocal enabledelayedexpansion'
+            echo "set OUT=${name}"
+            echo 'del /q "%OUT%" 2>nul'
+            echo "for %%f in (\"${name}.part*\") do ("
+            echo '  echo 追加 %%~nxf'
+            echo '  copy /b "%OUT%"+%%f "%OUT%.tmp" >nul'
+            echo '  move /y "%OUT%.tmp" "%OUT%" >nul'
+            echo ')'
+            echo 'echo 合并完成: %OUT%'
+            echo 'echo 请解压后运行 UniStudio.exe（无需安装 Python）'
+            echo 'pause'
+          } > restore-gitee-release.bat
+
+      - name: 建/取 Gitee 发行版
+        run: |
+          set -euo pipefail
+          base="https://gitee.com/api/v5/repos/${GOP}/${GREPO}"
+          rid=$(curl -sS "${base}/releases/tags/${GTAG}?access_token=${GITEE_TOKEN}" | jq -r '.id // empty')
+          if [ -z "$rid" ]; then
+            echo "发行版 ${GTAG} 不存在，创建…"
+            resp=$(curl -sS -X POST "${base}/releases" \
+              --data-urlencode "access_token=${GITEE_TOKEN}" \
+              --data-urlencode "tag_name=${GTAG}" \
+              --data-urlencode "name=${ASSET_NAME%.zip}" \
+              --data-urlencode "target_commitish=${TARGET}" \
+              --data-urlencode "prerelease=false" \
+              --data-urlencode "body@notes.md")
+            echo "$resp" | head -c 1200
+            rid=$(echo "$resp" | jq -r '.id // empty')
+          fi
+          if [ -z "$rid" ] || [ "$rid" = "null" ]; then echo "::error title=建发行版失败::见上一步返回"; exit 1; fi
+          echo "release id=$rid"
+          echo "RID=$rid" >> "$GITHUB_ENV"
+
+      - name: 上传分卷与脚本
+        run: |
+          set -euo pipefail
+          base="https://gitee.com/api/v5/repos/${GOP}/${GREPO}/releases/${RID}/attach_files"
+          curl -sS "${base}?access_token=${GITEE_TOKEN}&per_page=100" | jq -r '.[].name' > have.txt || true
+          for f in "$ASSET_NAME".part* restore-gitee-release.bat SHA256SUMS.txt; do
+            if grep -qx "$f" have.txt; then echo "跳过已存在 $f"; continue; fi
+            echo "上传 $f ($(du -m "$f" | cut -f1) MB)"
+            curl -sS --retry 2 -X POST "$base" \
+              -F "access_token=${GITEE_TOKEN}" -F "file=@${f}" \
+              | jq -r '.browser_download_url // .message // "uploaded"' || true
+          done
+
+      - name: 汇总
+        run: |
+          echo "Gitee 发行版：https://gitee.com/${GOP}/${GREPO}/releases/tag/${GTAG}" >> "$GITHUB_STEP_SUMMARY"
+          curl -sS "https://gitee.com/api/v5/repos/${GOP}/${GREPO}/releases/${RID}/attach_files?access_token=${GITEE_TOKEN}&per_page=100" \
+            | jq -r '.[] | "- \(.name) \(.size) bytes"' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 失败时把日志贴成注解
+        if: failure()
+        run: echo "::error title=镜像失败::看上面失败步骤输出；常见原因：GITEE_TOKEN 无效或无 projects 权限、附件超 100M"
