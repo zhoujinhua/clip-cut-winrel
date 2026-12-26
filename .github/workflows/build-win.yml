@@ -74,16 +74,19 @@ jobs:
           key: bin-win64-${{ hashFiles('tools/fetch_bin.py') }}
 
       - name: 补齐 bin/ 六件套
+        shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python tools/fetch_bin.py
+        run: |
+          python tools/fetch_bin.py *>&1 | Tee-Object -FilePath build.log -Append
+          exit $LASTEXITCODE
 
       - name: 打包
         id: build
         continue-on-error: true
         shell: pwsh
         run: |
-          python build.py --zip *>&1 | Tee-Object -FilePath build.log
+          python build.py --zip *>&1 | Tee-Object -FilePath build.log -Append
           $code = $LASTEXITCODE
           Write-Output "build.py rc=$code"
           exit $code
@@ -111,7 +114,7 @@ jobs:
           retention-days: 14
 
       - name: 失败也公开日志
-        if: steps.build.outcome != 'success'
+        if: always() && steps.build.outcome != 'success'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -120,4 +123,5 @@ jobs:
             gh release create "log-${{ github.run_number }}" build.log --title "log-${{ github.run_number }}" --notes "build.py 自检失败日志" 2>&1 | Write-Output
           }
           Write-Output '::error::build.py --zip 未通过，见 build.log'
+          if (Test-Path build.log) { Get-Content build.log -Tail 40 }
           exit 1
