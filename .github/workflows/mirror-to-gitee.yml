@@ -2,10 +2,16 @@ name: mirror-to-gitee
 
 # 把 GitHub Release 里的成品包镜像到 Gitee 发行版（国内直连下载）
 # 为什么分卷：Gitee 发行版单个附件上限 100M（GVP 200M），185M 的 zip 传不上去
-# 用法：Actions 页面选 mirror-to-gitee → Run workflow
+# 用法：Actions 页面选 mirror-to-gitee → Run workflow；或向 main 推本文件自动触发
 # 需要仓库 secret：GITEE_TOKEN（Gitee 私人令牌，勾 projects 即可）
 
 on:
+  # 推 main 时也跑一次：便于在无法手动触发 dispatch 的场景下自动镜像
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/mirror-to-gitee.yml"
+      - "mirror-trigger/**"
   workflow_dispatch:
     inputs:
       gh_tag:
@@ -31,8 +37,8 @@ jobs:
       GREPO: clip-cut
       TARGET: rc/v1.1.1-p15
       PART_MB: '90'
-      INPUT_TAG: ${{ inputs.gh_tag }}
-      GTAG: ${{ inputs.gitee_tag }}
+      INPUT_TAG: ${{ inputs.gh_tag || 'winbuild-6' }}
+      GTAG: ${{ inputs.gitee_tag || 'winbuild-6' }}
     steps:
       - name: 校验 GITEE_TOKEN
         run: |
@@ -78,7 +84,7 @@ jobs:
             echo '2. 双击 restore-gitee-release.bat，它会按顺序合并成分卷前的 zip；'
             echo '3. 解压得到的 zip，双击 UniStudio.exe 即可运行，不需要装 Python。'
             echo
-            echo '分卷是 Gitee 单附件 100M 上限导致的，合并前后的校验值见此页面附件 SHA256SUMS.txt。'
+            echo '分卷是 Gitee 单附件 100M 上限导致的，合并前后的校验值见 SHA256SUMS.txt。'
             echo
             echo '## 校验值'
             echo '```'
