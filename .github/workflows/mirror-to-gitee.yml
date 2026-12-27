@@ -1,17 +1,11 @@
 name: mirror-to-gitee
 
-# 把 GitHub Release 里的成品包镜像到 Gitee 发行版（国内直连下载）
-# 为什么分卷：Gitee 发行版单个附件上限 100M（GVP 200M），185M 的 zip 传不上去
-# 用法：Actions 页面选 mirror-to-gitee → Run workflow；或向 main 推本文件自动触发
-# 需要仓库 secret：GITEE_TOKEN（Gitee 私人令牌，勾 projects 即可）
+# 历史用途：把 GitHub Release 里的成品包分卷推到 Gitee 发行版。
+# 现状：GitHub runner（境外）→ gitee.com 上传大文件实测不通（40 分钟零字节后超时），
+#       分卷改为人工在 Gitee 网页上传（发行版 winbuild-6 已完成）。
+#       本工作流仅保留手动触发，推 main 不再自动运行；确认无用可直接删除本文件。
 
 on:
-  # 推 main 时也跑一次：便于在无法手动触发 dispatch 的场景下自动镜像
-  push:
-    branches: [main]
-    paths:
-      - ".github/workflows/mirror-to-gitee.yml"
-      - "mirror-trigger/**"
   workflow_dispatch:
     inputs:
       gh_tag:

@@ -3,6 +3,7 @@ name: build-win64
 # 出 Windows 免安装成品包：dist/UniStudio-<ver>-win64.zip
 # 用法 A（项目仓库里）：直接打当前 checkout
 # 用法 B（这个空仓库里）：先从 Gitee 拉源码再打包，产物发 Release，公开可下
+# 触发方式：仅手动（Actions → build-win64 → Run workflow），推 main 不再自动出包
 
 on:
   workflow_dispatch:
@@ -11,8 +12,6 @@ on:
         description: "Gitee 分支/tag（空仓库模式生效）"
         required: false
         default: "rc/v1.1.1-p15"
-  push:
-    branches: [main]
 
 permissions:
   contents: write
